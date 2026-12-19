@@ -2,11 +2,11 @@
 // A done is sent only if the pane is still done 15 s later with the same completion; each completion is sent once.
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile as execFileCallback } from 'node:child_process';
-import { mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, closeSync, writeSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { readConnection, signDelivery } from './link.mjs';
+import { readConnection, signDelivery, validateConnectionUrl } from './link.mjs';
 
 const execFile = promisify(execFileCallback);
 const STATUSES = new Set(['idle', 'working', 'blocked', 'done', 'unknown']);
@@ -54,6 +54,8 @@ export async function notifyHerdrEvent(input, dependencies) {
   const event = parseEvent(input);
   if (!event) return { sent: false, reason: 'invalid_event' };
   if (!dependencies.socketPath || !dependencies.stateDir || !dependencies.endpoint || !dependencies.secret) return { sent: false, reason: 'missing_config' };
+  let endpoint;
+  try { endpoint = validateConnectionUrl(dependencies.endpoint); } catch { return { sent: false, reason: 'missing_config' }; }
   const first = await snapshot(event, dependencies.readAgent);
   if (!first.agent) return { sent: false, reason: first.reason };
   const candidate = first.agent, status = event.agent_status;
@@ -86,8 +88,9 @@ export async function notifyHerdrEvent(input, dependencies) {
   const signature = signDelivery(dependencies.secret, deliveryId, timestamp, body);
   if (!signature) { releaseDelivery(claims, claimKey, owner); return { sent: false, reason: 'missing_config' }; }
   try {
-    const response = await (dependencies.fetcher ?? fetch)(dependencies.endpoint, {
+    const response = await (dependencies.fetcher ?? fetch)(endpoint, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'content-type': 'application/json', 'webhook-id': deliveryId, 'webhook-timestamp': timestamp, 'webhook-signature': `v1,${signature}` },
       body,
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -101,54 +104,72 @@ export async function notifyHerdrEvent(input, dependencies) {
   return { sent: true, status };
 }
 
-// One file per candidate. `wx` creation is the lock, so two hook processes for the same completion send once.
 function claimDelivery(claims, key) {
-  const path = join(claims, key), owner = randomUUID();
+  const path = join(claims, key), owner = randomUUID(), temporary = join(claims, owner);
   try {
     mkdirSync(claims, { recursive: true });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const fd = openSync(path, 'wx', 0o600);
-        try { writeSync(fd, JSON.stringify({ owner, expires: Date.now() + CLAIM_LEASE_MS, sent: null })); } finally { closeSync(fd); }
-        return owner;
-      } catch (error) {
-        if (error?.code !== 'EEXIST') return 'error';
-        const current = readClaim(path);
-        if (current && (current.sent || current.expires > Date.now())) return 'duplicate';
-        rmSync(path, { force: true });
-      }
+    try {
+      if (!clearExpired(path, false)) return 'duplicate';
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
     }
-    return 'duplicate';
-  } catch { return 'error'; }
+    mkdirSync(temporary, { mode: 0o700 });
+    try {
+      writeFileSync(join(temporary, owner), '', { mode: 0o600 });
+      renameSync(temporary, path);
+    } catch (error) {
+      rmSync(temporary, { recursive: true, force: true });
+      throw error;
+    }
+    return owner;
+  } catch (error) {
+    if (['EEXIST', 'ENOTEMPTY', 'EISDIR', 'ENOTDIR', 'ENOENT', 'EPERM'].includes(error.code) && existsSync(path)) return 'duplicate';
+    return 'error';
+  }
 }
 
-function readClaim(path) {
-  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+function clearExpired(path, pruning) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return true;
+  const now = Date.now();
+  if (!info.isFile() && !info.isDirectory()) return false;
+  if (pruning && now - info.mtimeMs <= CLAIM_KEEP_MS) return false;
+  if (info.isDirectory()) {
+    const [name] = readdirSync(path);
+    if (name) {
+      const marker = join(path, name);
+      if (!pruning && name.endsWith('.sent')) return false;
+      if (now - lstatSync(marker).mtimeMs < (pruning ? CLAIM_KEEP_MS : CLAIM_LEASE_MS)) return false;
+      unlinkSync(marker);
+    }
+    rmdirSync(path);
+  } else {
+    if (!pruning) {
+      let current;
+      try { current = JSON.parse(readFileSync(path, 'utf8')); } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+      if (current?.sent || (current?.expires ?? info.mtimeMs + CLAIM_LEASE_MS) > now) return false;
+    }
+    unlinkSync(path);
+  }
+  return true;
 }
 
 function markDelivered(claims, key, owner) {
   const path = join(claims, key);
-  if (readClaim(path)?.owner !== owner) return false;
   try {
-    const temporary = `${path}.${owner}.tmp`;
-    writeFileSync(temporary, JSON.stringify({ owner, expires: 0, sent: Date.now() }), { mode: 0o600 });
-    renameSync(temporary, path);
-    pruneClaims(claims);
-    return true;
+    renameSync(join(path, owner), join(path, owner + '.sent'));
   } catch { return false; }
+  try {
+    for (const name of readdirSync(claims)) clearExpired(join(claims, name), true);
+  } catch {}
+  return true;
 }
 
 function releaseDelivery(claims, key, owner) {
-  const path = join(claims, key), current = readClaim(path);
-  if (current?.owner === owner && !current.sent) rmSync(path, { force: true });
-}
-
-function pruneClaims(claims) {
+  const path = join(claims, key);
   try {
-    for (const name of readdirSync(claims)) {
-      const path = join(claims, name);
-      if (Date.now() - statSync(path).mtimeMs > CLAIM_KEEP_MS) rmSync(path, { force: true });
-    }
+    unlinkSync(join(path, owner));
+    rmdirSync(path);
   } catch {}
 }
 
